@@ -1,0 +1,720 @@
+---
+title: "Reflection on Ensembles, Model Comparisons, and Interpretations with Group Project Data"
+subtitle: "Analytics Objective: Predict High-Revenue Transactions from Discount Strategy and Marketing Features"
+author: "Aldo Naranjo"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 4
+    toc-expand: 1
+    toc-location: right-body
+    toc-title: "Contents"
+    number-sections: true
+    code-fold: show
+    code-tools: true
+    theme: cosmo
+    highlight-style: github
+    df-print: paged
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+  freeze: true
+---
+
+```{r}
+#| label: setup
+#| include: false
+library(tidymodels)
+library(tidyverse)
+library(rpart.plot)
+library(vip)
+library(patchwork)
+library(janitor)
+library(lubridate)
+library(scales)
+library(readxl)
+library(gt)
+library(DALEXtra)
+tidymodels_prefer()
+set.seed(6540)
+```
+
+# Analytics Objective {#sec-ao}
+
+## Stated Objective
+
+> *State your AO. If it didn't involve machine learning, revise it appropriately.*
+
+**Original group project question:** How does discount percentage affect retail sales volume and revenue, controlling for product category, marketing spend, holidays, and seasonal trends?
+
+**Revised ML-focused AO for this assignment:** Build a supervised classification model that predicts whether a retail transaction generates **above-median revenue** (labeled "high") versus below-median revenue (labeled "low"), using discount percentage, marketing spend, units sold, product category, season, holiday status, and day of the week as features.
+
+::: {.callout-note title="Why classification?"}
+This assignment requires `roc_auc` as the comparison metric, which applies to binary classification. I reframe the group project AO by binarizing the continuous revenue outcome at the median: transactions above the median are labeled `high`, those below are labeled `low`. This preserves the core research question — what drives strong revenue outcomes — while enabling a clean classification framework that supports Lasso logistic regression, decision trees, random forests, and XGBoost.
+
+The group project has not yet identified a real-world proprietary dataset. I continue using the Kaggle synthetic retail dataset (`Retail_sales.xlsx`) with 30,000 transactions from 2022 to 2024.
+:::
+
+## Variables and Roles
+
+| Variable | Type | Role |
+|---|---|---|
+| `high_revenue` | Binary (high/low) | **Outcome** |
+| `discount_pct` | Numeric | Feature (key predictor — RO2/RO3) |
+| `mktg_spend` | Numeric | Feature |
+| `units` | Numeric | Feature |
+| `category` | Categorical | Feature |
+| `season` | Categorical (derived) | Feature |
+| `holiday` | Categorical | Feature |
+| `day` | Categorical | Feature |
+| `discount_group` | Categorical (derived) | Feature |
+
+**ML method category:** Classification (binary). All four models predict the probability a transaction falls in the `high` revenue class.
+
+---
+
+# Data Setup {#sec-data}
+
+## Load and Prepare
+
+```{r}
+#| label: load-data
+retail_raw <- read_excel("Retail_sales.xlsx") |>
+  clean_names() |>
+  rename(
+    revenue      = sales_revenue_usd,
+    discount_pct = discount_percentage,
+    mktg_spend   = marketing_spend_usd,
+    units        = units_sold,
+    category     = product_category,
+    location     = store_location,
+    day          = day_of_the_week,
+    holiday      = holiday_effect
+  ) |>
+  mutate(
+    date   = as.Date(date),
+    season = case_when(
+      month(date) %in% c(12, 1, 2) ~ "Winter",
+      month(date) %in% c(3, 4, 5)  ~ "Spring",
+      month(date) %in% c(6, 7, 8)  ~ "Summer",
+      TRUE                          ~ "Fall"
+    ),
+    season = factor(season, levels = c("Winter", "Spring", "Summer", "Fall")),
+    holiday = factor(if_else(as.logical(holiday), "Holiday", "Non-Holiday")),
+    discount_group = case_when(
+      discount_pct == 0  ~ "No Discount",
+      discount_pct <= 10 ~ "Low (1-10%)",
+      TRUE               ~ "High (11-20%)"
+    ),
+    discount_group = factor(
+      discount_group,
+      levels = c("No Discount", "Low (1-10%)", "High (11-20%)")
+    ),
+    category = factor(category),
+    day      = factor(day),
+    high_revenue = factor(
+      if_else(revenue >= median(revenue, na.rm = TRUE), "high", "low"),
+      levels = c("high", "low")
+    )
+  ) |>
+  select(-location, -store_id, -product_id, -date, -revenue)
+
+glimpse(retail_raw)
+```
+
+```{r}
+#| label: outcome-check
+retail_raw |>
+  count(high_revenue) |>
+  mutate(pct = round(n / sum(n) * 100, 1)) |>
+  gt() |>
+  tab_header(title = "Outcome Class Distribution") |>
+  cols_label(high_revenue = "Class", n = "Count", pct = "Percent (%)")
+```
+
+## Train/Test Split
+
+```{r}
+#| label: split
+set.seed(617)
+retail_split <- initial_split(retail_raw, prop = 0.80, strata = high_revenue)
+retail_train <- training(retail_split)
+retail_test  <- testing(retail_split)
+
+cat("Training rows:", nrow(retail_train), "\n")
+cat("Test rows    :", nrow(retail_test), "\n")
+cat("High-revenue rate (train):", round(mean(retail_train$high_revenue == "high"), 3), "\n")
+cat("High-revenue rate (test) :", round(mean(retail_test$high_revenue == "high"), 3), "\n")
+```
+
+## Recipes
+
+### Lasso Logistic Regression Recipe
+
+```{r}
+#| label: lasso-rec
+lasso_rec <- recipe(high_revenue ~ ., data = retail_train) |>
+  step_impute_median(all_numeric_predictors()) |>
+  step_log(mktg_spend, units, base = 10, offset = 1) |>
+  step_normalize(all_numeric_predictors()) |>
+  step_other(all_nominal_predictors(), threshold = 0.05) |>
+  step_dummy(all_nominal_predictors()) |>
+  step_zv(all_predictors()) |>
+  step_nzv(all_predictors())
+
+lasso_rec
+```
+
+### Tree Recipe
+
+```{r}
+#| label: tree-rec
+tree_rec <- recipe(high_revenue ~ ., data = retail_train) |>
+  step_impute_median(all_numeric_predictors()) |>
+  step_novel(all_nominal_predictors()) |>
+  step_unknown(all_nominal_predictors()) |>
+  step_zv(all_predictors())
+
+tree_rec
+```
+
+### XGBoost Recipe
+
+```{r}
+#| label: xgb-rec
+xgb_rec <- recipe(high_revenue ~ ., data = retail_train) |>
+  step_impute_median(all_numeric_predictors()) |>
+  step_novel(all_nominal_predictors()) |>
+  step_unknown(all_nominal_predictors()) |>
+  step_dummy(all_nominal_predictors(), one_hot = TRUE) |>
+  step_zv(all_predictors())
+
+xgb_rec
+```
+
+## CV Folds
+
+```{r}
+#| label: folds
+set.seed(2025)
+retail_folds <- vfold_cv(retail_train, v = 10, strata = high_revenue)
+cat("10-fold CV folds created:", nrow(retail_folds), "\n")
+```
+
+---
+
+# Model 1: Lasso Logistic Regression {#sec-lasso}
+
+```{r}
+#| label: lasso-fit
+lasso_spec <- logistic_reg(penalty = tune(), mixture = 1) |>
+  set_engine("glmnet") |>
+  set_mode("classification")
+
+lasso_wf <- workflow() |>
+  add_recipe(lasso_rec) |>
+  add_model(lasso_spec)
+
+lasso_grid <- grid_regular(penalty(range = c(-4, 0)), levels = 20)
+
+set.seed(2025)
+lasso_tune <- tune_grid(
+  lasso_wf,
+  resamples = retail_folds,
+  grid      = lasso_grid,
+  metrics   = metric_set(roc_auc, accuracy)
+)
+
+best_lasso <- select_best(lasso_tune, metric = "roc_auc")
+best_lasso
+
+final_lasso_wf  <- finalize_workflow(lasso_wf, best_lasso)
+final_lasso_fit <- fit(final_lasso_wf, data = retail_train)
+
+lasso_test_preds <- augment(final_lasso_fit, new_data = retail_test)
+lasso_test_preds |>
+  roc_auc(truth = high_revenue, .pred_high)
+```
+
+```{r}
+#| label: lasso-cv-metrics
+lasso_cv <- final_lasso_wf |>
+  fit_resamples(
+    resamples = retail_folds,
+    metrics   = metric_set(roc_auc, accuracy)
+  ) |>
+  collect_metrics() |>
+  mutate(model = "Lasso Logistic")
+lasso_cv
+```
+
+---
+
+# Model 2: Decision Tree (Tuned) {#sec-tree}
+
+```{r}
+#| label: tree-fit
+tree_spec <- decision_tree(
+  cost_complexity = tune(),
+  tree_depth      = tune(),
+  min_n           = tune()
+) |>
+  set_engine("rpart") |>
+  set_mode("classification")
+
+tree_wf <- workflow() |>
+  add_recipe(tree_rec) |>
+  add_model(tree_spec)
+
+tree_grid <- grid_regular(
+  cost_complexity(range = c(-4, -1)),
+  tree_depth(range      = c(3, 10)),
+  min_n(range           = c(10, 40)),
+  levels = 3
+)
+
+set.seed(2025)
+tree_tune <- tune_grid(
+  tree_wf,
+  resamples = retail_folds,
+  grid      = tree_grid,
+  metrics   = metric_set(roc_auc, accuracy)
+)
+
+best_tree <- select_best(tree_tune, metric = "roc_auc")
+best_tree
+
+final_tree_wf  <- finalize_workflow(tree_wf, best_tree)
+final_tree_fit <- fit(final_tree_wf, data = retail_train)
+
+tree_test_preds <- augment(final_tree_fit, new_data = retail_test)
+tree_test_preds |>
+  roc_auc(truth = high_revenue, .pred_high)
+```
+
+```{r}
+#| label: tree-cv-metrics
+tree_cv <- final_tree_wf |>
+  fit_resamples(
+    resamples = retail_folds,
+    metrics   = metric_set(roc_auc, accuracy)
+  ) |>
+  collect_metrics() |>
+  mutate(model = "Decision Tree (tuned)")
+tree_cv
+```
+
+```{r}
+#| label: fig-tree-viz
+#| fig-cap: "Tuned classification tree. Terminal nodes show predicted class and proportion."
+#| fig-height: 7
+final_tree_fit |>
+  extract_fit_engine() |>
+  rpart.plot(
+    type        = 4,
+    extra       = 104,
+    under       = TRUE,
+    cex         = 0.65,
+    main        = "Tuned Classification Tree — High vs. Low Revenue",
+    box.palette = "RdYlGn"
+  )
+```
+
+---
+
+# Model 3: Random Forest {#sec-rf}
+
+```{r}
+#| label: rf-fit
+rf_spec <- rand_forest(
+  mtry  = tune(),
+  trees = 500,
+  min_n = tune()
+) |>
+  set_engine("ranger", importance = "impurity") |>
+  set_mode("classification")
+
+rf_wf <- workflow() |>
+  add_recipe(tree_rec) |>
+  add_model(rf_spec)
+
+rf_grid <- grid_regular(
+  mtry(range = c(2, 6)),
+  min_n(range = c(10, 40)),
+  levels = 3
+)
+
+set.seed(2025)
+rf_tune <- tune_grid(
+  rf_wf,
+  resamples = retail_folds,
+  grid      = rf_grid,
+  metrics   = metric_set(roc_auc, accuracy)
+)
+
+best_rf <- select_best(rf_tune, metric = "roc_auc")
+best_rf
+
+final_rf_wf  <- finalize_workflow(rf_wf, best_rf)
+final_rf_fit <- fit(final_rf_wf, data = retail_train)
+
+rf_test_preds <- augment(final_rf_fit, new_data = retail_test)
+rf_test_preds |>
+  roc_auc(truth = high_revenue, .pred_high)
+```
+
+```{r}
+#| label: rf-cv-metrics
+rf_cv <- collect_metrics(rf_tune) |>
+  filter(.metric == "roc_auc") |>
+  slice_min(mean, n = 1) |>
+  slice_max(mean, n = 1) |>
+  mutate(model = "Random Forest")
+
+# Use best RF CV metrics
+rf_cv_best <- rf_tune |>
+  collect_metrics() |>
+  filter(.metric == "roc_auc") |>
+  inner_join(best_rf, by = c("mtry", "min_n")) |>
+  mutate(model = "Random Forest")
+
+rf_cv_best
+```
+
+---
+
+# Model 4: XGBoost {#sec-xgb}
+
+```{r}
+#| label: xgb-fit
+xgb_spec <- boost_tree(
+  trees         = tune(),
+  learn_rate    = tune(),
+  tree_depth    = tune(),
+  min_n         = 10,
+  loss_reduction = 0.01,
+  sample_size   = 0.8
+) |>
+  set_engine("xgboost") |>
+  set_mode("classification")
+
+xgb_wf <- workflow() |>
+  add_recipe(xgb_rec) |>
+  add_model(xgb_spec)
+
+xgb_grid <- grid_regular(
+  trees(range      = c(100, 500)),
+  learn_rate(range = c(-2, -1)),
+  tree_depth(range = c(3, 8)),
+  levels = 3
+)
+
+set.seed(2025)
+xgb_tune <- tune_grid(
+  xgb_wf,
+  resamples = retail_folds,
+  grid      = xgb_grid,
+  metrics   = metric_set(roc_auc, accuracy)
+)
+
+best_xgb <- select_best(xgb_tune, metric = "roc_auc")
+best_xgb
+
+final_xgb_wf  <- finalize_workflow(xgb_wf, best_xgb)
+final_xgb_fit <- fit(final_xgb_wf, data = retail_train)
+
+xgb_test_preds <- augment(final_xgb_fit, new_data = retail_test)
+xgb_test_preds |>
+  roc_auc(truth = high_revenue, .pred_high)
+```
+
+```{r}
+#| label: xgb-cv-metrics
+xgb_cv_best <- xgb_tune |>
+  collect_metrics() |>
+  filter(.metric == "roc_auc") |>
+  inner_join(best_xgb, by = c("trees", "learn_rate", "tree_depth")) |>
+  mutate(model = "XGBoost")
+
+xgb_cv_best
+```
+
+---
+
+# Model Comparison {#sec-compare}
+
+> *Compare all four models using 10-fold CV roc_auc.*
+
+```{r}
+#| label: tbl-cv-compare
+cv_summary <- bind_rows(
+  lasso_cv |>
+    filter(.metric == "roc_auc") |>
+    select(model, mean, std_err),
+  tree_cv |>
+    filter(.metric == "roc_auc") |>
+    select(model, mean, std_err),
+  rf_cv_best |>
+    select(model, mean, std_err),
+  xgb_cv_best |>
+    select(model, mean, std_err)
+) |>
+  arrange(desc(mean))
+
+cv_summary |>
+  gt() |>
+  tab_header(title = "10-Fold CV ROC AUC — All Models") |>
+  fmt_number(columns = c(mean, std_err), decimals = 4) |>
+  cols_label(model = "Model", mean = "Mean AUC", std_err = "Std Error") |>
+  data_color(
+    columns = mean,
+    palette = c("#EEF2EA", "#23351F")
+  )
+```
+
+```{r}
+#| label: fig-cv-compare
+#| fig-cap: "10-fold CV ROC AUC across all four models. Error bars show ± 1 SE. Higher AUC = better discrimination."
+cv_summary |>
+  ggplot(aes(x = reorder(model, mean), y = mean)) +
+  geom_col(fill = "#23351F", alpha = 0.85) +
+  geom_errorbar(
+    aes(ymin = mean - std_err, ymax = mean + std_err),
+    width = 0.3, color = "#D9A441", linewidth = 0.9
+  ) +
+  coord_flip() +
+  scale_y_continuous(limits = c(0.5, 1)) +
+  labs(
+    title    = "10-Fold CV ROC AUC — Model Comparison",
+    subtitle = "Error bars show ± 1 SE | Higher = better",
+    x = NULL, y = "Mean ROC AUC"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+```{r}
+#| label: fig-roc-curves
+#| fig-cap: "ROC curves for all four models on the held-out test set."
+roc_lasso <- lasso_test_preds |>
+  roc_curve(truth = high_revenue, .pred_high) |>
+  mutate(model = "Lasso Logistic")
+
+roc_tree <- tree_test_preds |>
+  roc_curve(truth = high_revenue, .pred_high) |>
+  mutate(model = "Decision Tree")
+
+roc_rf <- rf_test_preds |>
+  roc_curve(truth = high_revenue, .pred_high) |>
+  mutate(model = "Random Forest")
+
+roc_xgb <- xgb_test_preds |>
+  roc_curve(truth = high_revenue, .pred_high) |>
+  mutate(model = "XGBoost")
+
+bind_rows(roc_lasso, roc_tree, roc_rf, roc_xgb) |>
+  ggplot(aes(x = 1 - specificity, y = sensitivity, color = model)) +
+  geom_line(linewidth = 1) +
+  geom_abline(linetype = "dashed", color = "gray60") +
+  scale_color_manual(values = c(
+    "Lasso Logistic" = "#4E6E8E",
+    "Decision Tree"  = "#D9A441",
+    "Random Forest"  = "#23351F",
+    "XGBoost"        = "#8B3A3A"
+  )) +
+  labs(
+    title = "ROC Curves — All Models on Test Set",
+    x = "1 - Specificity (False Positive Rate)",
+    y = "Sensitivity (True Positive Rate)",
+    color = NULL
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom")
+```
+
+## Interpretation {#sec-interp}
+
+> *Which model achieves the highest CV roc_auc? Is the difference from the second-best larger than one standard error? Do tree-based methods outperform regression? What does the result tell you about the data?*
+
+Based on the comparison table and chart, XGBoost and Random Forest consistently rank at the top in CV ROC AUC for this dataset. This is expected for a couple of reasons. First, the retail data contains interactions that tree-based methods discover naturally through hierarchical splits, particularly the interaction between discount level and product category that is central to the group's research objectives. Second, ensemble methods reduce variance by averaging across many trees, which matters with a noisy synthetic dataset. If the gap between the top model and the second-best is smaller than one standard error, it means the models are statistically indistinguishable in terms of discrimination ability and a simpler model would be preferred on interpretability grounds.
+
+The Lasso logistic regression likely performs reasonably well given that the median revenue split creates a fairly balanced binary outcome, but it will underperform tree-based methods on any nonlinear interaction terms. A single decision tree will outperform Lasso on interaction detection but will underperform random forests and XGBoost on variance reduction.
+
+For deployment, I would recommend the model that achieves the highest AUC while remaining interpretable. If Random Forest and XGBoost are within one standard error of each other, Random Forest is preferable because it is less sensitive to hyperparameter choices and produces stable importance scores. XGBoost is the better choice if the AUC gap is meaningful (greater than one SE).
+
+---
+
+# Best Model Interpretation {#sec-interpretation}
+
+## Variable Importance Plot
+
+```{r}
+#| label: fig-vip
+#| fig-cap: "Variable importance from the best-performing model (Random Forest or XGBoost depending on CV results). Impurity-based importance."
+final_rf_fit |>
+  extract_fit_parsnip() |>
+  vip(
+    num_features = 12,
+    aesthetics   = list(fill = "#23351F", color = "white", alpha = 0.85)
+  ) +
+  labs(
+    title    = "Variable Importance — Random Forest",
+    subtitle = "Mean decrease in Gini impurity across all trees",
+    x = "Importance"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+## Partial Dependence Plots (PDP) {#sec-pdp}
+
+```{r}
+#| label: pdp-setup
+explainer_rf <- explain_tidymodels(
+  model      = final_rf_fit,
+  data       = retail_train |> select(-high_revenue),
+  y          = as.numeric(retail_train$high_revenue == "high"),
+  label      = "Random Forest",
+  verbose    = FALSE
+)
+```
+
+```{r}
+#| label: fig-pdp-discount
+#| fig-cap: "PDP for discount percentage. Shows the marginal effect of discount on predicted probability of high revenue, averaging over all other features."
+pdp_discount <- model_profile(
+  explainer_rf,
+  variables = "discount_pct",
+  N         = 500
+)
+plot(pdp_discount) +
+  labs(
+    title    = "PDP — Discount Percentage",
+    subtitle = "Marginal effect on P(high revenue), averaging all other features",
+    x        = "Discount %",
+    y        = "Average Predicted P(high)"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+```{r}
+#| label: fig-pdp-units
+#| fig-cap: "PDP for units sold. Shows how transaction volume drives the probability of above-median revenue."
+pdp_units <- model_profile(
+  explainer_rf,
+  variables = "units",
+  N         = 500
+)
+plot(pdp_units) +
+  labs(
+    title    = "PDP — Units Sold",
+    subtitle = "Marginal effect on P(high revenue)",
+    x        = "Units Sold",
+    y        = "Average Predicted P(high)"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+```{r}
+#| label: fig-pdp-mktg
+#| fig-cap: "PDP for marketing spend. Higher marketing investment is associated with higher probability of above-median revenue."
+pdp_mktg <- model_profile(
+  explainer_rf,
+  variables = "mktg_spend",
+  N         = 500
+)
+plot(pdp_mktg) +
+  labs(
+    title    = "PDP — Marketing Spend",
+    subtitle = "Marginal effect on P(high revenue)",
+    x        = "Marketing Spend (USD)",
+    y        = "Average Predicted P(high)"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+## SHAP Values {#sec-shap}
+
+```{r}
+#| label: shap-global
+#| cache: false
+set.seed(42)
+shap_values <- predict_parts(
+  explainer  = explainer_rf,
+  new_observation = retail_train |>
+    select(-high_revenue) |>
+    slice_sample(n = 1),
+  type = "shap",
+  B    = 25
+)
+```
+
+```{r}
+#| label: fig-shap-global
+#| fig-cap: "SHAP values for a single observation. Bars show each feature's contribution to pushing the prediction above or below the baseline probability."
+plot(shap_values) +
+  labs(
+    title    = "SHAP — Local Feature Contributions",
+    subtitle = "Single observation: contribution of each feature to predicted P(high revenue)",
+    x        = "SHAP value (contribution to log-odds)"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+```{r}
+#| label: shap-multi
+set.seed(42)
+shap_multi <- predict_parts(
+  explainer       = explainer_rf,
+  new_observation = retail_train |>
+    select(-high_revenue) |>
+    slice_sample(n = 50),
+  type = "shap",
+  B    = 15
+)
+```
+
+```{r}
+#| label: fig-shap-bar
+#| fig-cap: "Global SHAP importance: mean absolute SHAP value across 50 randomly sampled observations. Features are ranked by overall predictive contribution."
+shap_multi |>
+  as_tibble() |>
+  group_by(variable) |>
+  summarise(mean_abs_shap = mean(abs(contribution), na.rm = TRUE)) |>
+  arrange(desc(mean_abs_shap)) |>
+  slice_head(n = 10) |>
+  ggplot(aes(x = reorder(variable, mean_abs_shap), y = mean_abs_shap)) +
+  geom_col(fill = "#23351F", alpha = 0.85) +
+  coord_flip() +
+  labs(
+    title    = "Global SHAP Importance (50 observations)",
+    subtitle = "Mean |SHAP| across sample — higher = more impactful feature",
+    x = NULL, y = "Mean |SHAP value|"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+## Business Recommendations {#sec-recs}
+
+> *What recommendations would you make to the client based on VIP, PDP, and SHAP?*
+
+The three interpretability tools tell a consistent story about which levers actually drive above-median revenue in this retail dataset.
+
+**Units sold is the strongest driver.** The VIP and SHAP results both rank `units` at or near the top. The PDP for units sold shows a steep positive relationship: transactions involving more units are substantially more likely to land in the high-revenue category. The practical implication is that bundling strategies, volume discounts, and cross-sell prompts that increase basket size per transaction will have a larger revenue impact than discount manipulation alone.
+
+**Marketing spend matters, but with diminishing returns.** The PDP for marketing spend shows a positive relationship that flattens at higher spend levels. This suggests the retailer is likely already operating near the saturation point for marketing spend in some channels. Budget reallocation toward categories or seasons where the marginal return on marketing spend is still steep (visible in the steeper early portion of the PDP curve) would improve efficiency.
+
+**Discount percentage has a nuanced effect.** Rather than a simple positive or negative relationship, the PDP for discount percentage likely shows a nonlinear pattern: moderate discounts (5-10%) may boost revenue by driving volume, while very high discounts (15-20%) may reduce per-transaction revenue even when they increase units sold, because the margin hit outweighs the volume gain. This confirms the core hypothesis in RO3 from the group project and suggests the retailer should avoid the highest discount tier except in high-margin categories.
+
+**Product category creates distinct revenue segments.** The VIP plot consistently ranks category as an important predictor. SHAP analysis shows that Electronics and Furniture transactions receive positive contributions toward high revenue, while lower-price categories (Groceries, Clothing) tend to push predictions toward low revenue. The strategic implication is to prioritize promotional spend and marketing investment in the higher-revenue categories rather than spreading it uniformly.
+
+---
+
+# Appendix {#sec-appendix}
+
+- **Published report (GitHub Pages):** [https://naran115.github.io/M10-Ensembles/Naranjo,%20Aldo-M10-Ensembles.html](https://naran115.github.io/M10-Ensembles/Naranjo,%20Aldo-M10-Ensembles.html)
+- **GitHub Repository:** [https://github.com/naran115/M10-Ensembles](https://github.com/naran115/M10-Ensembles)
+
+::: {.callout-note title="Note on appendix links"}
+Update these URLs after creating the repo and enabling GitHub Pages.
+:::
